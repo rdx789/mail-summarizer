@@ -7,6 +7,7 @@ fallback chain. No project-specific constants; import directly.
 import json
 import os
 import re
+import socket
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -205,7 +206,17 @@ def _medium_fetch(url, cookies, timeout):
 
 
 class NetworkDown(Exception):
-    """The direct fetch could not connect at all (DNS failure, no route)."""
+    """The direct fetch failed and a known-good host is unreachable too: our network is down."""
+
+
+def _network_is_up():
+    # A site that hangs up or whose domain is dead is that site's problem, not ours;
+    # only a failed connect to a host the app depends on anyway means we are offline.
+    try:
+        socket.create_connection(("gmail.googleapis.com", 443), timeout=5).close()
+        return True
+    except OSError:
+        return False
 
 
 def fetch_with_fallbacks(url, fallback_text="", verbose=True):
@@ -268,12 +279,11 @@ def fetch_with_fallbacks(url, fallback_text="", verbose=True):
         log("  Paywall detected.")
         hit_paywall = True
     except requests.ConnectionError as e:
-        if isinstance(e, (requests.exceptions.SSLError, requests.exceptions.ConnectTimeout,
-                          requests.exceptions.ProxyError)):
-            log(f"  -> failed: {e}")   # this site's problem (cert, slow accept), not our network
+        if _network_is_up():
+            log(f"  -> failed: {e}")   # this site's problem (hang-up, cert, dead domain), not our network
         else:
-            # DNS/no route: our network is down. Raise so the caller does not
-            # cache the email-body fallback as if the article were unreachable.
+            # Raise so the caller does not cache the email-body fallback as if
+            # the article were unreachable.
             raise NetworkDown(f"network unreachable fetching {url}: {e}") from e
     except Exception as e:
         log(f"  -> failed: {e}")

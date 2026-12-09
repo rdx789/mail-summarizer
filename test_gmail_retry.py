@@ -54,24 +54,30 @@ class GmailExecute(unittest.TestCase):
 
 
 class NetworkDown(unittest.TestCase):
-    def test_dns_failure_raises_not_fallback(self):
-        with mock.patch.object(fetch_article, 'fetch_article_text', side_effect=requests.ConnectionError('dns')):
+    def test_dns_failure_with_network_down_raises_not_fallback(self):
+        with mock.patch.object(fetch_article, 'fetch_article_text', side_effect=requests.ConnectionError('dns')), \
+             mock.patch.object(fetch_article, '_network_is_up', return_value=False):
             with self.assertRaises(fetch_article.NetworkDown):
                 fetch_article.fetch_with_fallbacks('https://example.com/a', 'body', verbose=False)
 
-    def test_ssl_error_still_falls_back(self):
-        with mock.patch.object(fetch_article, 'fetch_article_text', side_effect=requests.exceptions.SSLError('cert')), \
+    def _falls_back_with_network_up(self, exc):
+        with mock.patch.object(fetch_article, 'fetch_article_text', side_effect=exc), \
+             mock.patch.object(fetch_article, '_network_is_up', return_value=True), \
              mock.patch.object(fetch_article, '_try_archive_ph', side_effect=requests.Timeout()), \
              mock.patch.object(fetch_article, '_try_substack_rss', return_value=None), \
              mock.patch.object(fetch_article, '_try_12ft', side_effect=requests.Timeout()):
             self.assertEqual(fetch_article.fetch_with_fallbacks('https://example.com/a', 'body', verbose=False)[1], 'fallback')
 
+    def test_ssl_error_still_falls_back(self):
+        self._falls_back_with_network_up(requests.exceptions.SSLError('cert'))
+
     def test_connect_timeout_still_falls_back(self):
-        with mock.patch.object(fetch_article, 'fetch_article_text', side_effect=requests.ConnectTimeout('slow')), \
-             mock.patch.object(fetch_article, '_try_archive_ph', side_effect=requests.Timeout()), \
-             mock.patch.object(fetch_article, '_try_substack_rss', return_value=None), \
-             mock.patch.object(fetch_article, '_try_12ft', side_effect=requests.Timeout()):
-            self.assertEqual(fetch_article.fetch_with_fallbacks('https://example.com/a', 'body', verbose=False)[1], 'fallback')
+        self._falls_back_with_network_up(requests.ConnectTimeout('slow'))
+
+    def test_site_hangup_with_network_up_falls_back(self):
+        # trailer.web-view.net closes the connection on one link; that must not abort the whole run.
+        self._falls_back_with_network_up(requests.ConnectionError(
+            "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))"))
 
     def test_process_link_propagates_and_does_not_cache(self):
         cache = {}
