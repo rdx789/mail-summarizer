@@ -2,7 +2,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Mail Summarizer (skills variant) — wrapper script
 # LLM_BACKEND values match the local-llm-backend skill's naming:
-# "ollama" or "openai_compatible" (not "llama_server").
+# "ollama", "openai_compatible" (not "llama_server"), "omlx" or "mlx_lm".
 # ─────────────────────────────────────────────────────────────────────────────
 
 MAIL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,8 +16,8 @@ set -a
 # shellcheck disable=SC1091
 source "$MAIL_DIR/.env"
 set +a
-if [ "$LLM_BACKEND" != "ollama" ] && [ "$LLM_BACKEND" != "openai_compatible" ] && [ "$LLM_BACKEND" != "mlx_lm" ]; then
-    echo "ERROR: LLM_BACKEND='$LLM_BACKEND' in $MAIL_DIR/.env must be 'ollama', 'openai_compatible', or 'mlx_lm' — aborting."
+if [ "$LLM_BACKEND" != "ollama" ] && [ "$LLM_BACKEND" != "openai_compatible" ] && [ "$LLM_BACKEND" != "omlx" ] && [ "$LLM_BACKEND" != "mlx_lm" ]; then
+    echo "ERROR: LLM_BACKEND='$LLM_BACKEND' in $MAIL_DIR/.env must be 'ollama', 'openai_compatible', 'omlx', or 'mlx_lm' — aborting."
     exit 1
 fi
 if [ "$LLM_BACKEND" = "ollama" ] && { [ -z "$OLLAMA_URL" ] || [ -z "$OLLAMA_MODEL" ]; }; then
@@ -28,12 +28,26 @@ if [ "$LLM_BACKEND" = "openai_compatible" ] && [ -z "$LLAMA_MODEL_PATH" ]; then
     echo "ERROR: LLAMA_MODEL_PATH not set in $MAIL_DIR/.env — aborting."
     exit 1
 fi
+if [ "$LLM_BACKEND" = "omlx" ] && { [ -z "$OMLX_BASE_URL" ] || [ -z "$OMLX_MODEL" ] || [ -z "$OMLX_API_KEY" ]; }; then
+    echo "ERROR: OMLX_BASE_URL / OMLX_MODEL / OMLX_API_KEY not set in $MAIL_DIR/.env — aborting."
+    exit 1
+fi
 if [ "$LLM_BACKEND" = "mlx_lm" ] && [ -z "$MLX_MODEL" ]; then
     echo "ERROR: MLX_MODEL not set in $MAIL_DIR/.env — aborting."
     exit 1
 fi
 LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-/opt/homebrew/bin/llama-server}"
 LLAMA_PORT=8080
+OMLX_BIN="${OMLX_BIN:-$HOME/.omlx/bin/omlx}"
+
+# POST to an oMLX model endpoint ("load" or "unload"). The key goes through -K
+# rather than the command line, where `ps` would show it. 300s: loading reads
+# 20+ GB from disk.
+omlx_model() {
+    curl -sS --fail-with-body --max-time 300 -X POST \
+        -K <(printf 'header = "Authorization: Bearer %s"\n' "$OMLX_API_KEY") \
+        "$OMLX_BASE_URL/models/$OMLX_MODEL/$1"
+}
 
 # ── Redirect all output to log file ──────────────────────────────────────────
 exec >> "$LOG_FILE" 2>&1
@@ -82,6 +96,23 @@ if [ "$LLM_BACKEND" = "ollama" ]; then
         exit 1
     fi
     echo "  → $OLLAMA_MODEL loaded."
+elif [ "$LLM_BACKEND" = "omlx" ]; then
+    # ── Start oMLX if needed, then load the model before the run ──────────────
+    if ! curl -sf --max-time 10 "${OMLX_BASE_URL%/v1}/health" -o /dev/null; then
+        echo "Starting oMLX..."
+        if ! "$OMLX_BIN" start --timeout 120; then
+            echo "ERROR: could not start oMLX with $OMLX_BIN — aborting."
+            exit 1
+        fi
+    fi
+    echo "Loading $OMLX_MODEL into oMLX..."
+    if ! omlx_model load; then
+        echo ""
+        echo "ERROR: oMLX could not load $OMLX_MODEL (check OMLX_API_KEY, the model name and free memory) — aborting."
+        exit 1
+    fi
+    echo ""
+    echo "  → $OMLX_MODEL loaded."
 elif [ "$LLM_BACKEND" = "mlx_lm" ]; then
     # ── No server to manage — mlx_lm loads the model in-process inside main.py ──
     echo "LLM_BACKEND=mlx_lm — model loads in-process, nothing to start."
@@ -91,17 +122,22 @@ else
         echo "llama-server already responding on :$LLAMA_PORT — reusing."
     else
         echo "Starting llama-server..."
-        # No --parallel flag: leave it at llama-server's default (4 slots),
-        # which also makes --ctx-size apply per-slot rather than being
-        # divided across slots. 5 slots measured slower wall-clock than 4
+        # No --parallel flag: leave it at llama-server's default (4 slots).
+        # All 4 slots share one --ctx-size pool, so it must hold 4 articles
+        # plus their summaries: 16384 overflowed ("Context size has been
+        # exceeded") and failed all 4. 5 slots measured slower wall-clock than 4
         # on this hardware (memory-bandwidth contention) — don't add
         # --parallel 5 back without re-benchmarking.
+        # The last three flags keep Qwen 4's ~20B lookup table on disk, which
+        # is what lets it fit in 32 GB. Needs llama.cpp >= 1.2.0.
         "$LLAMA_SERVER_BIN" \
             --model "$LLAMA_MODEL_PATH" \
             --port  "$LLAMA_PORT" \
-            --ctx-size 16384 \
+            --ctx-size 32768 \
             --n-gpu-layers 99 \
-            --flash-attn on \
+            --load-mode mmap \
+            --lazy-mode on \
+            -ot per_layer_token_embd=CPU \
             &
         LLAMA_PID=$!
         LLAMA_STARTED_BY_US=true
@@ -139,6 +175,11 @@ if [ "$LLM_BACKEND" = "ollama" ]; then
         -d "{\"model\":\"$OLLAMA_MODEL\",\"prompt\":\"\",\"keep_alive\":0}" \
         -o /dev/null
     echo "  → $OLLAMA_MODEL unloaded."
+elif [ "$LLM_BACKEND" = "omlx" ]; then
+    # ── Unload the model so it frees GPU/RAM between runs; oMLX keeps running ──
+    echo "Unloading $OMLX_MODEL from oMLX..."
+    omlx_model unload || echo "WARNING: could not unload $OMLX_MODEL — unload it in the oMLX app."
+    echo ""
 elif $LLAMA_STARTED_BY_US; then
     # ── Stop llama-server if we started it ─────────────────────────────────────
     echo "Shutting down llama-server (PID $LLAMA_PID)..."

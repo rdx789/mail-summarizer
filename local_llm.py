@@ -22,10 +22,10 @@ def _require_env(name):
 
 
 LLM_BACKEND = _require_env('LLM_BACKEND')
-if LLM_BACKEND not in ('ollama', 'openai_compatible', 'mlx_lm'):
+if LLM_BACKEND not in ('ollama', 'openai_compatible', 'omlx', 'mlx_lm'):
     raise RuntimeError(
         f"LLM_BACKEND={LLM_BACKEND!r} is not valid — set it to 'ollama', "
-        f"'openai_compatible', or 'mlx_lm' in .env."
+        f"'openai_compatible', 'omlx', or 'mlx_lm' in .env."
     )
 
 if LLM_BACKEND == 'ollama':
@@ -35,6 +35,12 @@ elif LLM_BACKEND == 'openai_compatible':
     LLM_BASE_URL = _require_env('LLM_BASE_URL')
     LLM_MODEL    = _require_env('LLM_MODEL')
     LLM_API_KEY  = _require_env('LLM_API_KEY')
+elif LLM_BACKEND == 'omlx':
+    # oMLX speaks the same OpenAI-compatible API, so it shares
+    # _generate_openai_compatible(); only its settings are separate.
+    LLM_BASE_URL = _require_env('OMLX_BASE_URL')
+    LLM_MODEL    = _require_env('OMLX_MODEL')
+    LLM_API_KEY  = _require_env('OMLX_API_KEY')
 else:  # mlx_lm
     if platform.machine() != 'arm64':
         raise RuntimeError(
